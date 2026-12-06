@@ -8,8 +8,6 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_TIMEOUT_SECS: u64 = 30;
-const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_STREAM_BYTES: usize = 128 * 1024; // 单流最大保留 128KB，防止超大输出卡死客户端
 
 static RESOLVED_PATH: OnceLock<String> = OnceLock::new();
@@ -122,49 +120,17 @@ fn probe_zsh_path() -> Option<String> {
     Some(output[start..end].to_string())
 }
 
-pub fn expand_working_dir(raw_cwd: Option<&str>) -> Result<PathBuf, String> {
-    let path = match raw_cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some("~") => home_dir().ok_or_else(|| "无法解析用户主目录 (~)".to_string())?,
-        Some(p) if p.starts_with("~/") => {
-            let home = home_dir().ok_or_else(|| "无法解析用户主目录 (~)".to_string())?;
-            home.join(&p[2..])
-        }
-        Some(p) => PathBuf::from(p),
-        None => {
-            // GUI 应用启动时默认 cwd 往往是只读根目录 `/`；若当前为 `/` 则默认切到用户主目录
-            match env::current_dir() {
-                Ok(cur) if cur != Path::new("/") => cur,
-                _ => home_dir().unwrap_or_else(|| PathBuf::from("/tmp")),
-            }
-        }
-    };
-
-    if !path.exists() {
-        return Err(format!("指定的工作目录不存在: `{}`", path.display()));
-    }
-    if !path.is_dir() {
-        return Err(format!("指定的工作路径不是目录: `{}`", path.display()));
-    }
-
-    Ok(path)
-}
-
 pub fn execute_shell_command(
     command: &str,
-    working_dir: Option<&str>,
-    timeout_secs: Option<u64>,
+    cwd: &Path,
+    timeout_secs: u64,
 ) -> Result<ExecutionResult, String> {
-    let cwd = expand_working_dir(working_dir)?;
-    let timeout = Duration::from_secs(
-        timeout_secs
-            .unwrap_or(DEFAULT_TIMEOUT_SECS)
-            .clamp(1, MAX_TIMEOUT_SECS),
-    );
+    let timeout = Duration::from_secs(timeout_secs.max(1));
 
     let resolved_path = get_resolved_path();
     let mut cmd = Command::new("/bin/zsh");
     cmd.args(["-c", command])
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .env("PATH", resolved_path)
         .env("TERM", "dumb")
         .stdin(Stdio::null())

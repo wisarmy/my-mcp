@@ -55,7 +55,7 @@ fn validate_command_depth(command: &str, depth: usize) -> Result<(), String> {
 }
 
 /// 将复合 Shell 命令按常见分隔符拆分为独立子命令片段（感知引号与命令替换）。
-fn split_shell_segments(input: &str) -> Vec<String> {
+pub(crate) fn split_shell_segments(input: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut chars = input.chars().peekable();
@@ -119,6 +119,11 @@ fn split_shell_segments(input: &str) -> Vec<String> {
         }
 
         if !in_single && !in_double {
+            // 保留文件描述符重定向如 2>&1 / 1>&2，不要在 >& 或 <& 处拆分
+            if c == '&' && (current.ends_with('>') || current.ends_with('<')) {
+                current.push(c);
+                continue;
+            }
             if matches!(c, ';' | '|' | '&' | '\n' | '(' | ')') {
                 if !current.trim().is_empty() {
                     segments.push(current.trim().to_string());
@@ -186,7 +191,7 @@ fn collect_balanced(
 }
 
 /// 简单但感知引号的参数分词
-fn tokenize(segment: &str) -> Vec<String> {
+pub(crate) fn tokenize(segment: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -488,7 +493,7 @@ fn is_critical_path(raw: &str, recursive: bool) -> bool {
     false
 }
 
-fn is_env_assignment(token: &str) -> bool {
+pub(crate) fn is_env_assignment(token: &str) -> bool {
     if let Some((k, _)) = token.split_once('=') {
         !k.is_empty()
             && k.chars()
@@ -499,7 +504,7 @@ fn is_env_assignment(token: &str) -> bool {
     }
 }
 
-fn basename(path: &str) -> &str {
+pub(crate) fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
