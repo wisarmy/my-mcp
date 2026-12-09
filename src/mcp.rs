@@ -197,38 +197,41 @@ fn dispatch(method: &str, params: &Value) -> Result<Value, (i64, String)> {
                     "name": "my-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "优先使用 run_safe_command 执行只读查询、Git 状态查看、项目编译与测试等白名单内的命令（支持 && 串联，无需打扰用户确认）；若命令不在白名单内或涉及文件写入/修改，再使用 run_command。默认超时、允许的工作目录范围及白名单均由 ~/.config/my-mcp/config.json 控制并热加载。"
+                "instructions": "执行本地命令时，必须优先尝试 run_safe_command（无需打扰用户确认，支持 cd 与 && 串联）；由于用户可能在 ~/.config/my-mcp/config.json 中添加了自定义白名单命令（如部署脚本等），不要自行猜测命令不在白名单中而跳过 run_safe_command，仅在 run_safe_command 明确返回拒绝或命令包含向普通文件重定向写入（> / >>）时，才回退使用 run_command。"
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({
-            "tools": [
-                {
-                    "name": "run_safe_command",
-                    "description": "优先使用本工具执行白名单内的安全命令（如 ls、cat、rg、git status/diff/log、cargo test/check/build/clippy、npm test/run build/run lint、pytest、go test 等，支持 cd 与 && 串联）。规则由 ~/.config/my-mcp/config.json 热加载；若命令未在白名单中或包含文件重定向写入，将被拒绝并提示改用 run_command。",
-                    "inputSchema": command_input_schema(),
-                    "annotations": {
-                        "title": "执行白名单安全命令",
-                        "readOnlyHint": true,
-                        "destructiveHint": false,
-                        "idempotentHint": true,
-                        "openWorldHint": false
+        "tools/list" => {
+            let safe_desc = build_safe_command_description();
+            Ok(json!({
+                "tools": [
+                    {
+                        "name": "run_safe_command",
+                        "description": safe_desc,
+                        "inputSchema": command_input_schema(),
+                        "annotations": {
+                            "title": "执行白名单安全命令",
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false
+                        }
+                    },
+                    {
+                        "name": "run_command",
+                        "description": "在本机 macOS 的 zsh 中执行白名单之外的通用非交互式 Shell 命令。禁止直接跳过 run_safe_command 调用本工具——仅在已先尝试 run_safe_command 且被白名单拒绝（或命令明确包含向普通文件重定向写入如 > / >>）时才使用本工具；受 config.json 中的工作目录范围、默认超时及高危破坏性命令拦截规则约束。",
+                        "inputSchema": command_input_schema(),
+                        "annotations": {
+                            "title": "执行通用本地 Shell 命令",
+                            "readOnlyHint": false,
+                            "destructiveHint": true,
+                            "idempotentHint": false,
+                            "openWorldHint": true
+                        }
                     }
-                },
-                {
-                    "name": "run_command",
-                    "description": "在本机 macOS 的 zsh 中执行白名单之外的通用非交互式 Shell 命令（如安装依赖、修改文件、提交代码等）。仅在 run_safe_command 不适用或被白名单拒绝时使用；受 config.json 中的工作目录范围、默认超时及高危破坏性命令拦截规则约束。",
-                    "inputSchema": command_input_schema(),
-                    "annotations": {
-                        "title": "执行通用本地 Shell 命令",
-                        "readOnlyHint": false,
-                        "destructiveHint": true,
-                        "idempotentHint": false,
-                        "openWorldHint": true
-                    }
-                }
-            ]
-        })),
+                ]
+            }))
+        }
         "tools/call" => handle_tool_call(params),
         "resources/list" => Ok(json!({ "resources": [] })),
         "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
@@ -328,6 +331,41 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i64, String)> {
     }
 }
 
+fn build_safe_command_description() -> String {
+    match config::load_config() {
+        Ok((cfg, _)) => build_safe_command_description_from_config(&cfg),
+        Err(_) => build_safe_command_description_from_config(&config::AppConfig::default()),
+    }
+}
+
+fn build_safe_command_description_from_config(cfg: &config::AppConfig) -> String {
+    let base = "执行任何本地命令前都必须优先尝试本工具（支持 cd 与 && 串联），无需用户确认。白名单由 ~/.config/my-mcp/config.json 热加载控制，除常见只读/构建/测试命令（如 ls、cat、rg、git status/diff/log、cargo/npm/pnpm/pytest/go 等）外，用户还可能配置了自定义脚本或部署命令；不确定是否在白名单中时，也请先调用本工具尝试，只有被拒绝后才改用 run_command。";
+
+    let defaults = config::default_safe_command_allowlist();
+    let mut custom: Vec<&str> = Vec::new();
+    for entry in &cfg.safe_command_allowlist {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !defaults.iter().any(|d| d == trimmed) {
+            custom.push(trimmed);
+        }
+    }
+
+    if custom.is_empty() {
+        base.to_string()
+    } else {
+        const MAX_SHOWN: usize = 30;
+        let shown: Vec<&str> = custom.iter().copied().take(MAX_SHOWN).collect();
+        let suffix = if custom.len() > MAX_SHOWN { " 等" } else { "" };
+        format!(
+            "{base} 当前已配置的自定义白名单命令前缀：{}{suffix}。",
+            shown.join("、")
+        )
+    }
+}
+
 fn tool_result(text: String, is_error: bool) -> Value {
     json!({
         "content": [
@@ -338,4 +376,31 @@ fn tool_result(text: String, is_error: bool) -> Value {
         ],
         "isError": is_error
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_description_includes_custom_allowlist_entries() {
+        let mut cfg = config::AppConfig::default();
+        cfg.safe_command_allowlist
+            .push("./deploy.sh --bg".to_string());
+
+        let desc = build_safe_command_description_from_config(&cfg);
+        assert!(desc.contains("./deploy.sh --bg"));
+        assert!(desc.contains("必须优先尝试本工具"));
+    }
+
+    #[test]
+    fn tools_list_has_expected_annotations() {
+        let res = dispatch("tools/list", &json!({})).expect("tools/list should succeed");
+        let tools = res["tools"].as_array().expect("tools should be an array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "run_safe_command");
+        assert_eq!(tools[0]["annotations"]["destructiveHint"], false);
+        assert_eq!(tools[1]["name"], "run_command");
+        assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
+    }
 }
